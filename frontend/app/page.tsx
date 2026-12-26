@@ -191,8 +191,12 @@ export default function Home() {
                          style={{ height: `${Math.max(2, (d.probability / peak) * 100)}%` }} />
                   ))}
                 </div>
-                <div className="mt-2 flex justify-between font-mono text-[10px] text-white/50">
-                  <span>5a</span><span>11a</span><span>5p</span><span>11p</span><span>1a</span>
+                <div className="mt-2 flex gap-[3px] font-mono text-[10px] text-white/50" aria-hidden="true">
+                  {profile.map((d) => (
+                    <span key={d.hour} className="flex-1 whitespace-nowrap text-center">
+                      {[5, 11, 17, 23].includes(d.hour) ? hourLabel(d.hour) : ""}
+                    </span>
+                  ))}
                 </div>
               </div>
             ) : (

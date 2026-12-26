@@ -1,126 +1,185 @@
-# TTC delay predictor
+<h1 align="center">TTC Delay Predictor</h1>
 
-Predicts the chance of a subway delay at a TTC station in a given hour, trained on the TTC's public delay records from the City of Toronto open data portal.
+<p align="center">
+  Pick a subway station and a time. See how likely a delay is, and how the risk moves through the day.
+</p>
 
-The TTC data is an incident log: it only lists delays that happened. To turn that into a prediction problem, every station-hour in service becomes a row, labelled 1 if that hour had a delay of 5+ minutes. The model is trained on older years and tested on the most recent year, and it has to beat a simple baseline: the historical delay rate for that station, hour and weekday/weekend. Delays cluster, so the model also sees how many delays happened at the station, on the line and across the system in the hours just before.
+<p align="center">
+  <a href="https://ttc.ayaanshaikh.ca"><b>Try it</b></a>
+  &nbsp;·&nbsp;
+  <a href="#results">Results</a>
+  &nbsp;·&nbsp;
+  <a href="#api">API</a>
+  &nbsp;·&nbsp;
+  <a href="#run-it-locally">Run it locally</a>
+  &nbsp;·&nbsp;
+  <a href="#deployment">Deployment</a>
+</p>
 
-## Setup
+<p align="center">
+  <img src="assets/result.png" alt="A 2.6% chance of a 5+ minute delay at Bloor-Yonge at 5pm, next to a bar chart of the chance for each hour of the day" width="820">
+</p>
 
-```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-```
+TTC Delay Predictor estimates the chance of a subway delay of 5 or more minutes at a station in a given hour. It learns from every delay the TTC has published since 2019, then gets tested on the most recent year, which it never saw during training. The model is gradient boosting in scikit-learn, a FastAPI backend serves it, and the site is built with Next.js and Tailwind CSS.
 
-## Run
-
-```bash
-python -m ttc.download --since 2019   # fetch the yearly files into data/raw/
-python -m ttc.clean                   # one clean incident table -> data/incidents.csv
-python -m ttc.train                   # train, evaluate on the last 365 days, save models/
-uvicorn ttc.api:app --port 8010       # the API
-```
-
-Frontend (Next.js + Tailwind), in a second terminal:
-
-```bash
-cd frontend
-npm install
-npm run dev                           # open http://localhost:3000; API calls go to :8010
-```
-
-`npm run build` exports the site to `frontend/out/`, which FastAPI serves at `/`, so in production everything runs from one server on one port.
-
-`ttc.train` options: `--threshold 10` (what counts as a delay, in minutes), `--test-days 180`, `--min-incidents 50`, `--since 2021-01-01`.
-
-The evaluation is saved to `models/report.json` and shown on the page.
+> [!CAUTION]
+> This is a student project, not official TTC service information. Check [TTC service alerts](https://www.ttc.ca/service-advisories) before you travel.
 
 ## How it works
 
-| Step | File | What happens |
-| --- | --- | --- |
-| Download | `ttc/download.py` | Lists the dataset's files through the CKAN API and downloads each year |
-| Clean | `ttc/clean.py` | Normalizes column names, parses date and time, merges station spellings (`BLOOR STATION`, `YONGE BD STATION` → `BLOOR-YONGE`), maps line codes, drops duplicates |
-| Features | `ttc/features.py` | Builds the station × date × hour table, labels it, adds hour, weekday, month and historical rates |
-| Train | `ttc/train.py` | Time-based split, baseline vs `HistGradientBoostingClassifier`, metrics |
-| Serve | `ttc/api.py` | FastAPI endpoints, plus the built frontend |
-| Frontend | `frontend/` | Next.js (App Router) and Tailwind CSS, exported as static files |
+1. **Download.** Every yearly delay file comes from the [City of Toronto's open data portal](https://open.toronto.ca/dataset/ttc-subway-delay-data/) through its API ([`download.py`](ttc/download.py)).
+2. **Clean.** Station spellings are merged (`BLOOR STATION` and `YONGE BD STATION` both become Bloor-Yonge), renamed stations are joined (Dundas and TMU, Eglinton West and Cedarvale), and line-wide, yard and closed Line 3 entries are dropped ([`clean.py`](ttc/clean.py)).
+3. **Build the table.** The data only lists delays that happened. To learn how likely a delay is, every station and every hour of service becomes a row, labelled 1 if that hour had a delay of 5+ minutes ([`features.py`](ttc/features.py)).
+4. **Train.** Gradient boosting learns from the station, line, hour, day, month, each station's historical rate, and how many delays happened at the station, on its line and across the system in the hours just before ([`train.py`](ttc/train.py)).
+5. **Test.** The last 365 days are held out and scored against a baseline: the historical delay rate for that station, hour and weekday or weekend.
 
-Historical rates are computed from the training period only, so nothing from the test year leaks into the features.
+Recent history only uses hours before the one being predicted, so nothing leaks from the future.
 
-### Metrics
-
-Delays are rare (a few percent of station-hours), so accuracy is meaningless: predicting "no delay" every time would score above 95%. The report uses:
-
-- **PR AUC**: how well the model ranks delayed hours above quiet ones, focused on the rare positive class
-- **ROC AUC**: overall ranking quality
-- **Brier score / log loss**: whether the probabilities are well calibrated
-- **Top 5% hit rate**: of the 5% of station-hours flagged as riskiest, how many actually had a delay
+> [!NOTE]
+> There's no live feed. For times covered by the records, recent delays come from the data. For later times they're assumed quiet, unless you enter them on the page or pass them to the API.
 
 ## Results
 
-Trained on Jan 2019 – Nov 2025, tested on Dec 2025 – Nov 2026 (70 stations, 536,550 station-hours). A delay of 5+ minutes happened in 0.83% of station-hours.
+| | Baseline | Calendar only | With recent history |
+|---|---|---|---|
+| ROC AUC | 0.644 | 0.652 | **0.658** |
+| PR AUC | 0.017 | 0.018 | **0.018** |
+| Riskiest 5% of hours that had a delay | 2.5% | 2.6% | **2.7%** |
 
-| Method | ROC AUC | PR AUC | Top 5% hits |
-| --- | --- | --- | --- |
-| Baseline (historical rate) | 0.644 | 0.017 | 2.6% |
-| Gradient boosting, calendar features | 0.652 | 0.018 | 2.6% |
-| Gradient boosting, + recent history | 0.658 | 0.018 | 2.7% |
+Trained on January 2019 to November 2025 and tested on December 2025 to November 2026, across 70 stations and 536,550 station-hours. A delay of 5+ minutes happened in 0.83% of them, so accuracy means nothing here: predicting "no delay" every time would score over 99%. PR AUC is the main measure, since it focuses on the rare delayed hours.
 
-Recent history carries real signal: a station with a delay in the previous 3 hours is about twice as likely to have another. But 5+ minute delays at a single station are rare and mostly unpredictable from the calendar and recent activity alone, so the gain over the baseline is modest (+6.6% PR AUC). Weather and event data are the next things to try.
+Recent history carries real signal. A station with a delay in the previous 3 hours is about twice as likely to have another. But single-station delays are mostly unpredictable from the calendar and recent activity alone, so the gain over the baseline is modest: +6.6% PR AUC.
 
-Two data issues worth knowing:
+> [!WARNING]
+> Read the numbers as rough risk, not a forecast.
+>
+> - The scores are close to the baseline. The model ranks risky hours a little better than history alone does.
+> - Without live data, predictions for upcoming times assume nothing has gone wrong recently.
+> - Weather, events and planned closures aren't in the model yet.
 
-- The 2019–2021 files keep each month on a separate sheet. Reading only the first sheet silently drops 11 months a year; `clean.py` reads every sheet.
-- Some files the portal labels `.xlsx` are really CSV, so the cleaner checks the file's contents, not its extension.
+Two problems in the source data were worth catching:
+
+- The 2019–2021 files keep each month on its own sheet. Reading only the first one silently drops 11 months a year.
+- Some files labelled `.xlsx` are really CSV, so the cleaner checks what a file contains, not its name.
 
 ## API
 
-```
-GET /api/stations
-GET /api/predict?station=UNION&when=2027-01-15T08:30
-GET /api/predict?station=UNION&when=2027-01-15T08:30&station_recent=2&line_recent=5
-GET /api/profile?station=UNION&day=2027-01-15
-GET /api/report
+```sh
+curl "https://ttc.ayaanshaikh.ca/api/predict?station=UNION&when=2027-01-12T08:00"
 ```
 
-For times covered by the records, recent history comes from the data. For later times there is no live feed, so it's assumed quiet unless `station_recent` / `line_recent` (delays in the last 3 hours) are passed in.
+```json
+{
+  "station": "UNION",
+  "when": "2027-01-12T08:00",
+  "threshold_minutes": 5,
+  "probability": 0.0109,
+  "station_average": 0.0103,
+  "relative": 1.05,
+  "recent": { "station_last_3h": 0.0, "line_last_3h": 0.0, "source": "assumed" }
+}
+```
 
-## Deploy (VPS with Docker and GNU screen)
+| Field | What it is |
+|---|---|
+| `probability` | Chance of a 5+ minute delay starting at that station in that hour |
+| `station_average` | The station's average chance per hour, for comparison |
+| `relative` | `probability` divided by `station_average` |
+| `recent` | Delays in the 3 hours before, and whether they came from the `records`, were `entered`, or were `assumed` quiet |
 
-Training happens on your machine; the server only runs the trained model. The server needs Docker and `screen`.
+Add `station_recent` and `line_recent` (delays in the last 3 hours) to see how recent trouble changes the odds.
 
-### Behind an existing Caddy container (current setup)
+| Endpoint | What it returns |
+|---|---|
+| `GET /api/stations` | Every station with its line |
+| `GET /api/predict?station=&when=` | One prediction |
+| `GET /api/profile?station=&day=` | The chance for every hour of service that day |
+| `GET /api/report` | The test results above |
+| `GET /docs` | Interactive API docs |
 
-The VPS already runs Caddy in Docker (the shhecrets stack), holding ports 80 and 443. The ttc container joins that Docker network instead of publishing a port.
+Errors come back with a status code: `404` for an unknown station and `422` for a missing or invalid value, or a time between 2am and 5am, when the subway is closed.
 
-1. Train locally so `models/model.joblib` exists, then deploy:
-   ```bash
-   DEPLOY_HOST=user@your-vps NETWORK=infra_default ./scripts/deploy.sh
-   ```
-   This rsyncs the project (without the raw data), builds the image (including the Next.js site) and runs it in a detached screen session called `ttc`, reachable as `ttc:8010` on that network.
-2. Once: add the site block from `deploy/caddy/ttc.Caddyfile` to the Caddyfile, put a Cloudflare Origin Certificate for `*.ayaanshaikh.ca` where Caddy can read it, add a proxied DNS record `ttc`, and restart the proxy container.
+## Run it locally
 
-### Behind nginx on the host
+You need Python 3.10 or later and Node 20.9 or later.
 
-Leave out `NETWORK`: the container publishes on `127.0.0.1:8010`, and `deploy/nginx/ttc.conf` proxies to it (`sudo certbot --nginx -d ttc.ayaanshaikh.ca` adds HTTPS).
+```sh
+git clone https://github.com/ayaans16/ttc-delay-predictor.git
+cd ttc-delay-predictor
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
 
-### Day to day
+Get the data and train the model:
 
-On the server: `screen -r ttc` to watch the logs (Ctrl-a d to detach), `screen -ls` to list sessions. To refresh the data, download, clean and train locally, then run `deploy.sh` again.
+```sh
+python -m ttc.download --since 2019
+python -m ttc.clean
+python -m ttc.train
+```
 
-## Tests
+Start the API on `http://127.0.0.1:8010`:
 
-```bash
+```sh
+uvicorn ttc.api:app --port 8010
+```
+
+In a second terminal, start the site on `http://localhost:3000`. It forwards `/api` to the local API:
+
+```sh
+cd frontend
+npm ci
+npm run dev
+```
+
+> [!TIP]
+> If the page loads but predictions fail, the model is probably missing or older than the code. Run `python -m ttc.clean && python -m ttc.train` again.
+
+### Test
+
+With the virtual environment active, from the top folder:
+
+```sh
 pytest
 ```
 
-The tests generate fake data in the real file format (`tests/make_sample.py`) and run the whole pipeline end to end, so they work offline.
+The tests build fake data in the real file format, so they run offline.
 
-## Ideas to try next
+### Train
 
-- Weather (Environment Canada hourly data): snow and extreme cold should matter a lot
-- Holidays, Leafs/Raptors/Jays home games, school terms
-- Predict at the line level ("a delay anywhere on Line 1 in the next hour"), which is less noisy than a single station
-- A live feed (TTC service alerts) so recent history works for real-time predictions
-- Predict delay length for an incident, not only whether one happens
-- Bus and streetcar data, which use the same format
+`python -m ttc.train` takes a few options:
+
+| Option | Default | What it does |
+|---|---|---|
+| `--threshold` | 5 | Minutes of delay that count as a delay |
+| `--test-days` | 365 | How many recent days to hold out for testing |
+| `--min-incidents` | 50 | Drop stations with fewer delays than this |
+| `--since` | all | Only use data from this date on |
+
+It saves the model to `models/model.joblib` and the test results to `models/report.json`.
+
+## Deployment
+
+| Part | Where it runs |
+|---|---|
+| Site and API | One Docker container on a VPS. The image builds the Next.js site to static files and FastAPI serves them alongside the API |
+| HTTPS | Caddy, which already runs on the server, proxies `ttc.ayaanshaikh.ca` to the container. Cloudflare sits in front |
+
+Training happens locally. The server only runs the trained model. To deploy or update:
+
+```sh
+DEPLOY_HOST=user@server NETWORK=infra_default ./scripts/deploy.sh
+```
+
+This copies the code and model to the server, builds the image and runs it in a GNU screen session called `ttc`, on the same Docker network as Caddy. The site block for Caddy is in [`deploy/caddy/ttc.Caddyfile`](deploy/caddy/ttc.Caddyfile), and a host nginx version is in [`deploy/nginx/ttc.conf`](deploy/nginx/ttc.conf).
+
+## Layout
+
+| Path | What's in it |
+|---|---|
+| [`ttc/`](ttc) | Download, cleaning, features, training and the FastAPI app |
+| [`frontend/`](frontend) | The Next.js site |
+| [`tests/`](tests) | Tests for cleaning, history features and the whole pipeline |
+| [`scripts/`](scripts) | Deploy and run scripts |
+| [`deploy/`](deploy) | Caddy and nginx configs |
