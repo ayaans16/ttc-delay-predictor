@@ -15,7 +15,7 @@ export default function Footer({ report }: { report: Report | null }) {
           <ul className="mt-3 space-y-1.5 text-sm">
             <li><a className="hover:text-white/70" href="/docs">API docs</a></li>
             <li><a className="hover:text-white/70" href="https://open.toronto.ca/dataset/ttc-subway-delay-data/" target="_blank" rel="noreferrer">Data source</a></li>
-            <li><a className="hover:text-white/70" href="https://github.com/ayaans16" target="_blank" rel="noreferrer">GitHub</a></li>
+            <li><a className="hover:text-white/70" href="https://github.com/ayaans16/ttc-delay-predictor" target="_blank" rel="noreferrer">GitHub</a></li>
           </ul>
         </div>
         <div>
