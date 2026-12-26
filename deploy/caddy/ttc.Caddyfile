@@ -1,0 +1,9 @@
+# Add to the shhecrets Caddyfile (infra/Caddyfile), then restart the proxy container.
+# The ttc container joins the infra_default network, so Caddy reaches it by name.
+# voxelcode-cert.pem is the Cloudflare Origin Certificate for *.ayaanshaikh.ca.
+
+ttc.ayaanshaikh.ca {
+	tls /certs/voxelcode-cert.pem /certs/voxelcode-key.pem
+	encode zstd gzip
+	reverse_proxy ttc:8010
+}

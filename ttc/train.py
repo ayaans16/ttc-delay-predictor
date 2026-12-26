@@ -1,5 +1,7 @@
 """Train the delay model, compare it with the baseline on the most recent year, and save both."""
 
+from __future__ import annotations
+
 import argparse
 import json
 from pathlib import Path
@@ -33,25 +35,9 @@ def top_k_hit_rate(y, p, frac=0.05) -> float:
     return round(float(y[idx].mean()), 4)
 
 
-def run(threshold: int, min_incidents: int, test_days: int, since: str | None):
-    incidents = pd.read_csv(CLEAN_PATH, parse_dates=["timestamp"])
-    if since:
-        incidents = incidents[incidents["timestamp"] >= since]
-
-    stations = F.busy_stations(incidents, min_incidents)
-    lines = F.station_lines(incidents)
-    panel = F.build_panel(incidents, stations, threshold)
-
-    cutoff = panel["date"].max() - pd.Timedelta(days=test_days)
-    train = panel[panel["date"] <= cutoff]
-    test = panel[panel["date"] > cutoff]
-
-    rates = F.fit_rates(train)
-    train_x = F.encode(F.add_rate_features(train, rates), stations, lines)
-    test_x = F.encode(F.add_rate_features(test, rates), stations, lines)
-
-    model = HistGradientBoostingClassifier(
-        categorical_features=[F.FEATURES.index(c) for c in F.CATEGORICAL],
+def make_model(columns: list[str]) -> HistGradientBoostingClassifier:
+    return HistGradientBoostingClassifier(
+        categorical_features=[columns.index(c) for c in F.CATEGORICAL if c in columns],
         learning_rate=0.06,
         max_iter=400,
         max_leaf_nodes=31,
@@ -60,11 +46,40 @@ def run(threshold: int, min_incidents: int, test_days: int, since: str | None):
         validation_fraction=0.1,
         random_state=0,
     )
-    model.fit(train_x[F.FEATURES], train_x["delayed"])
 
+
+def scores(y, p) -> dict:
+    return {**metrics(y, p), "top5pct_hit_rate": top_k_hit_rate(y, p)}
+
+
+def run(threshold: int, min_incidents: int, test_days: int, since: str | None):
+    incidents = pd.read_csv(CLEAN_PATH, parse_dates=["timestamp"])
+    if since:
+        incidents = incidents[incidents["timestamp"] >= since]
+
+    recent = incidents["timestamp"].max() - pd.Timedelta(days=test_days)
+    stations = F.busy_stations(incidents, min_incidents, active_since=recent)
+    lines = F.station_lines(incidents)
+    table = F.hourly_delays(incidents, stations, threshold)
+    panel = F.build_panel(incidents, stations, threshold)
+    panel = F.add_history_features(panel, table, lines)
+
+    cutoff = panel["date"].max() - pd.Timedelta(days=test_days)
+    train = panel[panel["date"] <= cutoff]
+    test = panel[panel["date"] > cutoff]
+
+    rates = F.fit_rates(train)
+    train_x = F.encode(F.add_rate_features(train, rates), stations, lines)
+    test_x = F.encode(F.add_rate_features(test, rates), stations, lines)
+    y_train = train_x["delayed"]
     y = test_x["delayed"].to_numpy()
-    p_model = model.predict_proba(test_x[F.FEATURES])[:, 1]
+
+    calendar = make_model(F.CALENDAR_FEATURES).fit(train_x[F.CALENDAR_FEATURES], y_train)
+    model = make_model(F.FEATURES).fit(train_x[F.FEATURES], y_train)
+
     p_base = F.baseline_predict(test, rates)
+    p_cal = calendar.predict_proba(test_x[F.CALENDAR_FEATURES])[:, 1]
+    p_model = model.predict_proba(test_x[F.FEATURES])[:, 1]
 
     report = {
         "threshold_minutes": threshold,
@@ -74,13 +89,14 @@ def run(threshold: int, min_incidents: int, test_days: int, since: str | None):
         "train_rows": int(len(train)),
         "test_rows": int(len(test)),
         "test_delay_rate": round(float(y.mean()), 4),
-        "baseline": {**metrics(y, p_base), "top5pct_hit_rate": top_k_hit_rate(y, p_base)},
-        "model": {**metrics(y, p_model), "top5pct_hit_rate": top_k_hit_rate(y, p_model)},
+        "baseline": scores(y, p_base),
+        "calendar_model": scores(y, p_cal),
+        "model": scores(y, p_model),
     }
 
     MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump({"model": model, "stations": stations, "lines": lines, "rates": rates,
-                 "threshold": threshold, "report": report}, MODEL_PATH)
+                 "history": table, "threshold": threshold, "report": report}, MODEL_PATH)
     REPORT_PATH.write_text(json.dumps(report, indent=2))
     return report
 
@@ -91,8 +107,9 @@ def print_report(r: dict):
     print(f"test  {r['test_period'][0]} to {r['test_period'][1]} ({r['test_rows']:,} station-hours)")
     print(f"delays in test period: {r['test_delay_rate']:.2%} of station-hours\n")
     print(f"{'':10}{'ROC AUC':>9}{'PR AUC':>9}{'Brier':>10}{'Log loss':>10}{'Top 5% hits':>13}")
-    for name in ("baseline", "model"):
-        m = r[name]
+    names = {"baseline": "baseline", "calendar_model": "calendar", "model": "+history"}
+    for key, name in names.items():
+        m = r[key]
         print(f"{name:10}{m['roc_auc']:>9.3f}{m['pr_auc']:>9.3f}{m['brier']:>10.5f}"
               f"{m['log_loss']:>10.5f}{m['top5pct_hit_rate']:>13.1%}")
     gain = r["model"]["pr_auc"] / r["baseline"]["pr_auc"] - 1

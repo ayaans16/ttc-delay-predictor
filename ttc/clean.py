@@ -1,5 +1,7 @@
 """Load the raw TTC files and turn them into one clean incident table."""
 
+from __future__ import annotations
+
 import re
 from pathlib import Path
 
@@ -28,9 +30,6 @@ STATION_ALIASES = {
     "YONGE": "BLOOR-YONGE",
     "YONGE-BLOOR": "BLOOR-YONGE",
     "BLOOR YONGE": "BLOOR-YONGE",
-    "ST GEORGE": "ST. GEORGE",
-    "ST. GEORGE YUS": "ST. GEORGE",
-    "ST. GEORGE BD": "ST. GEORGE",
     "SHEPPARD-YONGE": "SHEPPARD-YONGE",
     "SHEPPARD YONGE": "SHEPPARD-YONGE",
     "SPADINA YUS": "SPADINA",
@@ -41,7 +40,23 @@ STATION_ALIASES = {
     "VMC": "VAUGHAN METROPOLITAN CENTRE",
     "NORTH YORK CTR": "NORTH YORK CENTRE",
     "NORTH YORK CENTER": "NORTH YORK CENTRE",
+    "SHEPPARD": "SHEPPARD-YONGE",
+    "QUEEN S PARK": "QUEEN'S PARK",
+    "QUEENS PARK": "QUEEN'S PARK",
+    "TMU": "DUNDAS (TMU)",
+    "DUNDAS": "DUNDAS (TMU)",
+    "EGLINTON WEST": "CEDARVALE",
+    "SCARBOROUGH CTR": "SCARBOROUGH CENTRE",
 }
+
+# Line-wide entries, yards and other locations that aren't a station
+NOT_A_STATION = re.compile(
+    r"\bLINE\b|SUBWA|\bYARD\b|CARHOUSE|TORONTO TRANSIT|RAPID TRAN|"
+    r"^YONGE[- ]UNIVERSITY|^BLOOR[- ]DANFORTH|^SRT\b|BUILD UP|\bWYE\b|HOSTLER"
+)
+
+# Line 3 Scarborough closed in July 2023
+CLOSED = {"SCARBOROUGH CENTRE", "LAWRENCE EAST", "MIDLAND", "ELLESMERE", "MCCOWAN"}
 
 LINE_MAP = {
     "YU": "YU", "YUS": "YU", "Y/U": "YU", "1": "YU", "LINE 1": "YU",
@@ -57,14 +72,17 @@ def clean_station(name) -> str | None:
     s = name.upper().strip()
     s = re.sub(r"\(.*?\)", " ", s)
     s = re.sub(r"\b(STATION|STN|STATIO|STA)\b\.?", " ", s)
-    s = re.sub(r"\b(TO|APPROACHING|APPROACH|AND)\b.*$", " ", s)  # "X TO Y" segments -> first station
+    s = re.sub(r"\b(TO|TOWARDS?|APPROA[A-Z]*|AND)\b.*$", " ", s)  # "X TO Y" segments -> first station
+    s = re.sub(r"\bST\.\s*", "ST ", s)
     s = re.sub(r"[^A-Z0-9.\- ]", " ", s)
     s = re.sub(r"\s+", " ", s).strip(" -.")
-    if not s:
+    s = re.sub(r"(\s*-\s*|\s+)(PLATFORM|PLATFOR|PLATFO|PLATF|PLAT|PLA|PL|P)$", "", s).strip(" -.")
+    if not s or NOT_A_STATION.search(s):
         return None
     s = STATION_ALIASES.get(s, s)
     s = re.sub(r"\s+(YUS|YU|BD|SHP|SRT|LINE \d)$", "", s)
-    return STATION_ALIASES.get(s, s)
+    s = STATION_ALIASES.get(s, s)
+    return None if s in CLOSED else s
 
 
 def clean_line(value) -> str:
@@ -79,16 +97,28 @@ def clean_line(value) -> str:
     return "OTHER"
 
 
+def is_excel(path: Path) -> bool:
+    # .xlsx files are zip archives; some "xlsx" downloads from the portal are really CSV
+    with open(path, "rb") as f:
+        return f.read(2) == b"PK"
+
+
 def read_raw(path: Path) -> pd.DataFrame:
-    if path.suffix.lower() == ".csv":
-        df = pd.read_csv(path, dtype=str)
+    if is_excel(path):
+        # older yearly files keep each month on its own sheet
+        sheets = pd.read_excel(path, dtype=object, engine="openpyxl", sheet_name=None)
+        frames = [tidy(df, f"{path.name} [{name}]") for name, df in sheets.items() if len(df)]
     else:
-        df = pd.read_excel(path, dtype=object)
+        frames = [tidy(pd.read_csv(path, dtype=str), path.name)]
+    return pd.concat(frames, ignore_index=True)
+
+
+def tidy(df: pd.DataFrame, source: str) -> pd.DataFrame:
     df.columns = [str(c).strip().lower() for c in df.columns]
     df = df.rename(columns=COLUMNS)
     missing = {"date", "time", "station", "min_delay"} - set(df.columns)
     if missing:
-        raise ValueError(f"{path.name}: missing columns {sorted(missing)}")
+        raise ValueError(f"{source}: missing columns {sorted(missing)}")
     return df[[c for c in COLUMNS.values() if c in df.columns]]
 
 

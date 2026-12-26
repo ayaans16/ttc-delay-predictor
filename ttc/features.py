@@ -5,18 +5,28 @@ every station-hour in service gets a row, and the label says whether that
 hour had a delay of at least `threshold` minutes.
 """
 
+from __future__ import annotations
+
 import numpy as np
 import pandas as pd
 
 SERVICE_HOURS = [h for h in range(24) if h not in (2, 3, 4)]  # subway is closed ~2am-5am
 SERVICE_HOURS_ORDERED = list(range(5, 24)) + [0, 1]  # a service day runs 5am to 2am
-FEATURES = ["station_id", "line_id", "hour", "weekday", "month", "is_weekend", "rate_station_hour", "rate_station"]
+CALENDAR_FEATURES = ["station_id", "line_id", "hour", "weekday", "month", "is_weekend",
+                     "rate_station_hour", "rate_station"]
+HISTORY_FEATURES = ["station_prev3", "station_prev24", "line_prev1", "line_prev3", "system_prev1"]
+FEATURES = CALENDAR_FEATURES + HISTORY_FEATURES
 CATEGORICAL = ["station_id", "line_id"]
 
 
-def busy_stations(incidents: pd.DataFrame, min_incidents: int) -> list[str]:
+def busy_stations(incidents: pd.DataFrame, min_incidents: int, active_since=None) -> list[str]:
+    """Stations with enough history. With active_since, also drop stations that have
+    gone quiet since then (e.g. Line 3 Scarborough, closed in 2023)."""
     counts = incidents["station"].value_counts()
-    return sorted(counts[counts >= min_incidents].index)
+    keep = set(counts[counts >= min_incidents].index)
+    if active_since is not None:
+        keep &= set(incidents.loc[incidents["timestamp"] >= active_since, "station"])
+    return sorted(keep)
 
 
 def station_lines(incidents: pd.DataFrame) -> dict[str, str]:
@@ -82,3 +92,75 @@ def encode(panel: pd.DataFrame, stations: list[str], lines: dict[str, str]) -> p
     out["station_id"] = out["station"].map(station_index).astype(np.int16)
     out["line_id"] = out["station"].map(lines).map(line_index).fillna(4).astype(np.int8)
     return out
+
+
+# --- Recent history -----------------------------------------------------------
+# Delays cluster: a signal fault or a busy rush hour causes several in a row.
+# These features count delays in the hours just before each station-hour,
+# using only the past, so nothing leaks from the hour being predicted.
+
+def hourly_delays(incidents: pd.DataFrame, stations: list[str], threshold: int) -> pd.DataFrame:
+    """Hours x stations table: number of delays of `threshold`+ minutes starting in each hour."""
+    inc = incidents[incidents["station"].isin(stations) & (incidents["min_delay"] >= threshold)]
+    start = incidents["timestamp"].min().normalize()
+    end = incidents["timestamp"].max().normalize() + pd.Timedelta(hours=23)
+    hours = pd.date_range(start, end, freq="h")
+    table = (inc.groupby([inc["timestamp"].dt.floor("h"), "station"]).size()
+             .unstack(fill_value=0)
+             .reindex(index=hours, columns=stations, fill_value=0))
+    return table.astype(np.int16)
+
+
+def line_totals(table: pd.DataFrame, lines: dict[str, str]) -> pd.DataFrame:
+    return table.T.groupby(lambda s: lines.get(s, "OTHER")).sum().T
+
+
+def previous(table, hours: int):
+    """Sum over the `hours` hours before each hour (the hour itself is excluded)."""
+    return table.rolling(hours, min_periods=1).sum().shift(1).fillna(0)
+
+
+def add_history_features(panel: pd.DataFrame, table: pd.DataFrame, lines: dict[str, str]) -> pd.DataFrame:
+    out = panel.copy()
+    out["ts"] = out["date"] + pd.to_timedelta(out["hour"].astype(int), unit="h")
+    out["line"] = out["station"].map(lines).fillna("OTHER")
+
+    by_line = line_totals(table, lines)
+    station_level = pd.DataFrame({
+        "station_prev3": previous(table, 3).stack(),
+        "station_prev24": previous(table, 24).stack(),
+    })
+    station_level.index.names = ["ts", "station"]
+    line_level = pd.DataFrame({
+        "line_prev1": previous(by_line, 1).stack(),
+        "line_prev3": previous(by_line, 3).stack(),
+    })
+    line_level.index.names = ["ts", "line"]
+    system = previous(table.sum(axis=1), 1).rename("system_prev1")
+    system.index.name = "ts"
+
+    out = out.merge(station_level.reset_index(), on=["ts", "station"], how="left")
+    out = out.merge(line_level.reset_index(), on=["ts", "line"], how="left")
+    out = out.merge(system.reset_index(), on="ts", how="left")
+    out[HISTORY_FEATURES] = out[HISTORY_FEATURES].fillna(0).astype(np.float32)
+    return out.drop(columns=["ts", "line"])
+
+
+def history_at(table: pd.DataFrame, lines: dict[str, str], station: str, ts: pd.Timestamp) -> dict | None:
+    """The same history features for a single station and hour, or None if outside the records."""
+    ts = pd.Timestamp(ts).floor("h")
+    if ts - pd.Timedelta(hours=24) < table.index[0] or ts - pd.Timedelta(hours=1) > table.index[-1]:
+        return None
+    line = lines.get(station, "OTHER")
+    line_cols = [s for s in table.columns if lines.get(s, "OTHER") == line]
+
+    def window(cols, hours):
+        return float(table.loc[ts - pd.Timedelta(hours=hours): ts - pd.Timedelta(hours=1), cols].to_numpy().sum())
+
+    return {
+        "station_prev3": window([station], 3),
+        "station_prev24": window([station], 24),
+        "line_prev1": window(line_cols, 1),
+        "line_prev3": window(line_cols, 3),
+        "system_prev1": window(list(table.columns), 1),
+    }
